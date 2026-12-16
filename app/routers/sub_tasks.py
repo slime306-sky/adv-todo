@@ -1,4 +1,4 @@
-﻿from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from datetime import datetime, timedelta, timezone
 from math import floor
 from sqlalchemy import func, or_
@@ -7,7 +7,12 @@ from sqlalchemy.orm import Session
 from app.core.audit import log_audit_event
 from app.core.errors import api_error
 from app.core.security import get_current_user, get_db, require_role
-from app.core.timeline import build_sub_task_timing_fields
+from app.core.timeline import (
+    build_sub_task_timing_fields,
+    compute_sub_task_tag,
+    ensure_task_not_blocked,
+    is_sub_task_overdue,
+)
 from app.models.sub_task import SubTask, SubTaskPriority, SubTaskStatus
 from app.models.sub_task_update_request import SubTaskUpdateRequest, SubTaskUpdateRequestStatus, SubTaskUpdateRequestType
 from app.models.task import Task, TaskStatus
@@ -153,12 +158,14 @@ def _serialize_user_reference(user: User | None, fallback_id: int | None):
 
 def _serialize_sub_task(sub_task: SubTask):
     end_date = sub_task.calculate_end_date() if sub_task.start_date else None
+    parent_task = getattr(sub_task, "task", None)
     return {
         "id": sub_task.id,
         "title": sub_task.title,
         "description": sub_task.description,
         "status": sub_task.status,
-        "tag": sub_task.tag,
+        "tag": compute_sub_task_tag(sub_task, parent_task),
+        "is_overdue": is_sub_task_overdue(sub_task, parent_task),
         "raw_weightage_priority": sub_task.raw_weightage_priority,
         "weightage_priority": sub_task.weightage_priority,
         "subtask_priority": sub_task.subtask_priority,
@@ -511,6 +518,7 @@ def _create_sub_task_record(
 ):
     task = validate_task(db, sub_task_payload.task_id)
     ensure_user_can_manage_task(task, current_user)
+    ensure_task_not_blocked(task)
     if task.status == TaskStatus.complete.value:
         raise api_error(
             status_code=409,
@@ -695,6 +703,7 @@ def get_sub_tasks(
     page_size: int = Query(default=10, ge=1, le=100),
     search: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    overdue: bool | None = Query(default=None),
     task_id: int | None = Query(default=None),
 ):
     query = db.query(SubTask)
@@ -736,13 +745,19 @@ def get_sub_tasks(
             )
         )
 
-    total = query.count()
-    items = (
-        query.order_by(SubTask.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
+    if overdue is not None:
+        all_items = query.order_by(SubTask.id.desc()).all()
+        filtered = [st for st in all_items if is_sub_task_overdue(st, getattr(st, "task", None)) is overdue]
+        total = len(filtered)
+        items = filtered[(page - 1) * page_size : page * page_size]
+    else:
+        total = query.count()
+        items = (
+            query.order_by(SubTask.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
+        )
 
     return {
         "items": [_serialize_sub_task(item) for item in items],
@@ -802,6 +817,7 @@ def update_sub_task(
     if not existing_task:
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
     ensure_user_can_manage_sub_task(sub_task, current_user, existing_task)
+    ensure_task_not_blocked(existing_task)
 
     # Prevent updates on subtasks with pending CREATE requests
     if _has_pending_create_request(db, sub_task_id):
@@ -926,6 +942,7 @@ def complete_sub_task(
         )
 
     ensure_user_can_manage_sub_task(sub_task, current_user, task)
+    ensure_task_not_blocked(task)
 
     # Prevent completion on subtasks with pending CREATE requests
     if _has_pending_create_request(db, sub_task_id):
@@ -1200,6 +1217,7 @@ def delete_sub_task(
     if not task:
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
     ensure_user_can_manage_sub_task(sub_task, current_user, task)
+    ensure_task_not_blocked(task)
 
     remaining_priority_sub_tasks = (
         db.query(SubTask)

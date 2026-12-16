@@ -1,10 +1,11 @@
-﻿from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit_event
 from app.core.errors import api_error
 from app.core.security import get_current_user, get_db, require_role
+from app.core.timeline import ensure_task_not_blocked
 from app.models.activity import Activity
 from app.models.sub_task import SubTask
 from app.models.sub_task_update_request import (
@@ -116,6 +117,7 @@ def create_activity(
         )
 
     ensure_user_can_manage_sub_task(sub_task, current_user, task)
+    ensure_task_not_blocked(task)
 
     if _has_pending_create_request(db, activity.sub_task_id):
         raise api_error(
@@ -382,6 +384,7 @@ def get_sub_task_activities(
         )
 
     ensure_user_can_manage_sub_task(sub_task, current_user, task)
+    ensure_task_not_blocked(task)
 
     query = (
         db.query(Activity)

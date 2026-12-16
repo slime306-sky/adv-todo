@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, root_validator
@@ -78,6 +78,13 @@ class TaskResponse(BaseModel):
     description: str
     non_priority_flag: bool
     status: TaskStatus
+    tag: str | None = None
+    is_overdue: bool = False
+    blocked_at: datetime | None = None
+    blocked_reason: str | None = None
+    blocked_by: UserReference | None = None
+    previous_status: str | None = None
+    total_blocked_seconds: int = 0
     estimated_days: int
     estimated_hours: int
     start_date: datetime | None = None
@@ -108,6 +115,13 @@ class TaskAdminResponse(BaseModel):
     description: str
     non_priority_flag: bool
     status: TaskStatus
+    tag: str | None = None
+    is_overdue: bool = False
+    blocked_at: datetime | None = None
+    blocked_reason: str | None = None
+    blocked_by: UserReference | None = None
+    previous_status: str | None = None
+    total_blocked_seconds: int = 0
     estimated_days: int
     estimated_hours: int
     start_date: datetime | None = None
@@ -255,6 +269,41 @@ class TaskCreationRequestResponse(BaseModel):
 
 class TaskCreationRequestListResponse(BaseModel):
     items: list[TaskCreationRequestResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class TaskBlockRequestCreate(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=500)
+
+
+class TaskBlockDirectRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class TaskBlockRequestDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class TaskBlockRequestResponse(BaseModel):
+    id: int
+    task_id: int
+    task_title: str | None = None
+    requested_by: UserReference
+    request_type: str = "block"
+    status: str
+    reason: str
+    review_comment: str | None = None
+    reviewed_by: UserReference | None = None
+    created_at: datetime
+    reviewed_at: datetime | None = None
+
+
+class TaskBlockRequestListResponse(BaseModel):
+    items: list[TaskBlockRequestResponse]
     total: int
     page: int
     page_size: int

@@ -1,4 +1,4 @@
-﻿import enum
+import enum
 from datetime import datetime, timedelta
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, CheckConstraint
@@ -23,6 +23,7 @@ class SubTaskTag(str, enum.Enum):
     early = "early"
     late = "late"
     in_progress = "in progress"
+    overdue = "overdue"
 
 
 class SubTask(Base):

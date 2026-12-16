@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timedelta
+from datetime import datetime, timedelta
 import uuid
 
 from fastapi import APIRouter, Depends, Query
@@ -13,12 +13,22 @@ from app.core.security import get_current_user, get_db, require_role
 from app.core.timeline import (
     build_sub_task_timing_fields,
     calculate_task_behind_hours_from_sub_tasks,
+    compute_sub_task_tag,
+    compute_task_tag,
+    ensure_task_not_blocked,
+    is_sub_task_overdue,
+    is_task_overdue,
 )
 import logging
 from app.core.database import SessionLocal
 from app.models.category import Category
 from app.models.department import Department
 from app.models.sub_task import SubTask, SubTaskStatus, SubTaskPriority
+from app.models.task_block_request import (
+    TaskBlockRequest,
+    TaskBlockRequestStatus,
+    TaskBlockRequestType,
+)
 from app.models.task_creation_request import TaskCreationRequest, TaskCreationRequestStatus
 from app.models.sub_task_update_request import SubTaskUpdateRequest, SubTaskUpdateRequestStatus, SubTaskUpdateRequestType
 from app.models.task import Task, TaskStatus
@@ -37,6 +47,11 @@ from app.schemas.task import (
     TaskPriorityBulkUpdateResponse,
     TaskAdminListResponse,
     TaskAdminResponse,
+    TaskBlockDirectRequest,
+    TaskBlockRequestCreate,
+    TaskBlockRequestDecision,
+    TaskBlockRequestListResponse,
+    TaskBlockRequestResponse,
     TaskCreationRequestDecision,
     TaskCreationRequestListResponse,
     TaskCreationRequestResponse,
@@ -171,12 +186,14 @@ def _resolve_category(db: Session, category_id: int | None) -> Category | None:
 
 
 def _serialize_sub_task(sub_task: SubTask):
+    parent_task = getattr(sub_task, "task", None)
     return {
         "id": sub_task.id,
         "title": sub_task.title,
         "description": sub_task.description,
         "status": sub_task.status,
-        "tag": getattr(sub_task, "tag", None),
+        "tag": compute_sub_task_tag(sub_task, parent_task),
+        "is_overdue": is_sub_task_overdue(sub_task, parent_task),
         "raw_weightage_priority": sub_task.raw_weightage_priority,
         "weightage_priority": sub_task.weightage_priority,
         "subtask_priority": sub_task.subtask_priority,
@@ -202,6 +219,13 @@ def _serialize_task(task: Task, include_sub_tasks: bool = False, db: Session | N
         "description": task.description,
         "non_priority_flag": task.non_priority_flag,
         "status": task.status,
+        "tag": compute_task_tag(task),
+        "is_overdue": is_task_overdue(task),
+        "blocked_at": task.blocked_at,
+        "blocked_reason": task.blocked_reason,
+        "blocked_by": _serialize_user_reference(getattr(task, "blocker", None), task.blocked_by),
+        "previous_status": task.previous_status,
+        "total_blocked_seconds": int(task.total_blocked_seconds or 0),
         "estimated_days": task.estimated_days,
         "estimated_hours": task.estimated_hours,
         "start_date": task.start_date,
@@ -1399,6 +1423,7 @@ def complete_task(
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
 
     ensure_user_can_manage_task(task, current_user)
+    ensure_task_not_blocked(task)
 
     task.status = TaskStatus.complete.value
 
@@ -1647,12 +1672,14 @@ def get_all_tasks_admin(
     page_size: int = Query(default=10, ge=1, le=100),
     search: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    overdue: bool | None = Query(default=None),
     department_id: int | None = Query(default=None),
     category_id: int | None = Query(default=None),
 ):
     query = db.query(Task).options(
         selectinload(Task.department),
         selectinload(Task.category),
+        selectinload(Task.blocker),
         selectinload(Task.sub_tasks).selectinload(SubTask.assignee).selectinload(User.departments),
     )
 
@@ -1671,19 +1698,19 @@ def get_all_tasks_admin(
             or_(Task.title.ilike(search_pattern), Task.description.ilike(search_pattern))
         )
 
-    print(
-        query.statement.compile(
-            compile_kwargs={"literal_binds": True}
+    if overdue is not None:
+        all_tasks = query.order_by(Task.id.desc()).all()
+        filtered_tasks = [t for t in all_tasks if is_task_overdue(t) is overdue]
+        total = len(filtered_tasks)
+        tasks = filtered_tasks[(page - 1) * page_size : page * page_size]
+    else:
+        total = query.count()
+        tasks = (
+            query.order_by(Task.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
         )
-    )
-
-    total = query.count()
-    tasks = (
-        query.order_by(Task.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
 
     result = []
     valid_statuses = {status.value for status in TaskStatus}
@@ -1696,6 +1723,13 @@ def get_all_tasks_admin(
                 "description": task.description,
                 "non_priority_flag": task.non_priority_flag,
                 "status": safe_status,
+                "tag": compute_task_tag(task),
+                "is_overdue": is_task_overdue(task),
+                "blocked_at": task.blocked_at,
+                "blocked_reason": task.blocked_reason,
+                "blocked_by": _serialize_user_reference(getattr(task, "blocker", None), task.blocked_by),
+                "previous_status": task.previous_status,
+                "total_blocked_seconds": int(task.total_blocked_seconds or 0),
                 "estimated_days": task.estimated_days,
                 "estimated_hours": task.estimated_hours,
                 "start_date": task.start_date,
@@ -1714,6 +1748,289 @@ def get_all_tasks_admin(
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size,
     }
+
+
+def _serialize_block_request(req: TaskBlockRequest):
+    return {
+        "id": req.id,
+        "task_id": req.task_id,
+        "task_title": req.task.title if getattr(req, "task", None) else None,
+        "requested_by": _serialize_user_reference(req.requester, req.requested_by),
+        "request_type": getattr(req, "request_type", TaskBlockRequestType.block.value),
+        "status": req.status,
+        "reason": req.reason,
+        "review_comment": req.review_comment,
+        "reviewed_by": _serialize_user_reference(req.reviewer, req.reviewed_by),
+        "created_at": req.created_at,
+        "reviewed_at": req.reviewed_at,
+    }
+
+
+def _apply_task_block(db: Session, task: Task, actor: User, reason: str | None) -> None:
+    if task.status == TaskStatus.complete.value:
+        raise api_error(
+            status_code=409,
+            code="TASK_ALREADY_COMPLETE",
+            message="Cannot block a completed task",
+        )
+    if task.status == TaskStatus.blocked.value:
+        raise api_error(
+            status_code=409,
+            code="TASK_ALREADY_BLOCKED",
+            message="Task is already blocked",
+        )
+    task.previous_status = task.status
+    task.status = TaskStatus.blocked.value
+    task.blocked_at = datetime.utcnow()
+    task.blocked_reason = reason
+    task.blocked_by = actor.id
+    log_audit_event(
+        db=db,
+        action="BLOCK",
+        entity_type="task",
+        entity_id=task.id,
+        user_id=actor.id,
+        message=f"Task blocked (paused): {reason or 'No reason provided'}",
+    )
+
+
+def _apply_task_unblock(db: Session, task: Task, actor: User) -> None:
+    if task.status != TaskStatus.blocked.value:
+        raise api_error(
+            status_code=409,
+            code="TASK_NOT_BLOCKED",
+            message="Task is not currently blocked",
+        )
+    now = datetime.utcnow()
+    if task.blocked_at is not None:
+        paused_delta = max(0, int((now - task.blocked_at).total_seconds()))
+        task.total_blocked_seconds = int(task.total_blocked_seconds or 0) + paused_delta
+    restored = task.previous_status or TaskStatus.not_complete.value
+    if restored == TaskStatus.blocked.value:
+        restored = TaskStatus.not_complete.value
+    task.status = restored
+    task.blocked_at = None
+    task.blocked_reason = None
+    task.blocked_by = None
+    task.previous_status = None
+    log_audit_event(
+        db=db,
+        action="UNBLOCK",
+        entity_type="task",
+        entity_id=task.id,
+        user_id=actor.id,
+        message=f"Task unblocked and restored to '{restored}'",
+    )
+
+
+@router.get("/tasks/block-requests", response_model=TaskBlockRequestListResponse)
+def list_task_block_requests(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    status: str | None = Query(default=None),
+    request_type: str | None = Query(default=None),
+):
+    query = db.query(TaskBlockRequest).options(
+        selectinload(TaskBlockRequest.task),
+        selectinload(TaskBlockRequest.requester),
+        selectinload(TaskBlockRequest.reviewer),
+    )
+    if current_user.role != "admin":
+        query = query.filter(TaskBlockRequest.requested_by == current_user.id)
+    if status:
+        query = query.filter(TaskBlockRequest.status == status)
+    if request_type:
+        query = query.filter(TaskBlockRequest.request_type == request_type)
+    total = query.count()
+    items = (
+        query.order_by(TaskBlockRequest.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": [_serialize_block_request(item) for item in items],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+    }
+
+
+@router.post("/tasks/block-requests/{request_id}/decision", response_model=TaskBlockRequestResponse)
+def decide_task_block_request(
+    request_id: int,
+    payload: TaskBlockRequestDecision,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("admin")),
+):
+    req = db.query(TaskBlockRequest).filter(TaskBlockRequest.id == request_id).first()
+    if not req:
+        raise api_error(status_code=404, code="BLOCK_REQUEST_NOT_FOUND", message="Block request not found")
+    if req.status != TaskBlockRequestStatus.pending.value:
+        raise api_error(status_code=409, code="BLOCK_REQUEST_ALREADY_REVIEWED", message="Block request already reviewed")
+
+    task = db.query(Task).filter(Task.id == req.task_id).first()
+    if not task:
+        raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
+
+    req.reviewed_by = admin.id
+    req.reviewed_at = datetime.utcnow()
+    req.review_comment = payload.comment
+    req_type = getattr(req, "request_type", TaskBlockRequestType.block.value)
+
+    if payload.decision == "approve":
+        if req_type == TaskBlockRequestType.unblock.value:
+            _apply_task_unblock(db, task, admin)
+        else:
+            _apply_task_block(db, task, admin, req.reason)
+        req.status = TaskBlockRequestStatus.approved.value
+    else:
+        req.status = TaskBlockRequestStatus.rejected.value
+        log_audit_event(
+            db=db,
+            action=(
+                "REJECT_UNBLOCK_REQUEST"
+                if req_type == TaskBlockRequestType.unblock.value
+                else "REJECT_BLOCK_REQUEST"
+            ),
+            entity_type="task",
+            entity_id=task.id,
+            user_id=admin.id,
+            message=f"Rejected {req_type} request #{req.id}: {payload.comment or ''}",
+        )
+
+    db.commit()
+    db.refresh(req)
+    return _serialize_block_request(req)
+
+
+def _create_block_or_unblock_request(
+    db: Session,
+    task_id: int,
+    payload: TaskBlockRequestCreate,
+    current_user: User,
+    request_type: TaskBlockRequestType,
+):
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
+
+    if current_user.role != "admin" and task.created_by != current_user.id:
+        is_assignee = (
+            db.query(SubTask)
+            .filter(SubTask.task_id == task_id, SubTask.assigned_to == current_user.id)
+            .first()
+            is not None
+        )
+        if not is_assignee:
+            raise api_error(
+                status_code=403,
+                code="INSUFFICIENT_PERMISSIONS",
+                message=f"You do not have permission to request {request_type.value}ing this task",
+            )
+
+    if task.status == TaskStatus.complete.value:
+        raise api_error(
+            status_code=409,
+            code="TASK_ALREADY_COMPLETE",
+            message=f"Cannot {request_type.value} a completed task",
+        )
+    if request_type == TaskBlockRequestType.block and task.status == TaskStatus.blocked.value:
+        raise api_error(status_code=409, code="TASK_ALREADY_BLOCKED", message="Task is already blocked")
+    if request_type == TaskBlockRequestType.unblock and task.status != TaskStatus.blocked.value:
+        raise api_error(status_code=409, code="TASK_NOT_BLOCKED", message="Task is not currently blocked")
+
+    existing_pending = (
+        db.query(TaskBlockRequest)
+        .filter(
+            TaskBlockRequest.task_id == task_id,
+            TaskBlockRequest.request_type == request_type.value,
+            TaskBlockRequest.status == TaskBlockRequestStatus.pending.value,
+        )
+        .first()
+    )
+    if existing_pending:
+        raise api_error(
+            status_code=409,
+            code=f"{request_type.value.upper()}_REQUEST_ALREADY_PENDING",
+            message=f"A pending {request_type.value} request already exists for this task",
+        )
+
+    block_req = TaskBlockRequest(
+        task_id=task_id,
+        requested_by=current_user.id,
+        request_type=request_type.value,
+        status=TaskBlockRequestStatus.pending.value,
+        reason=payload.reason.strip(),
+    )
+    db.add(block_req)
+    db.flush()
+    log_audit_event(
+        db=db,
+        action=f"REQUEST_{request_type.value.upper()}",
+        entity_type="task",
+        entity_id=task.id,
+        user_id=current_user.id,
+        message=f"Requested to {request_type.value} task: {block_req.reason}",
+    )
+    db.commit()
+    db.refresh(block_req)
+    return _serialize_block_request(block_req)
+
+
+@router.post("/tasks/{task_id}/block-request", response_model=TaskBlockRequestResponse, status_code=201)
+def create_task_block_request(
+    task_id: int,
+    payload: TaskBlockRequestCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _create_block_or_unblock_request(db, task_id, payload, current_user, TaskBlockRequestType.block)
+
+
+@router.post("/tasks/{task_id}/unblock-request", response_model=TaskBlockRequestResponse, status_code=201)
+def create_task_unblock_request(
+    task_id: int,
+    payload: TaskBlockRequestCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _create_block_or_unblock_request(db, task_id, payload, current_user, TaskBlockRequestType.unblock)
+
+
+@router.post("/tasks/{task_id}/block", response_model=TaskResponse)
+def block_task_admin(
+    task_id: int,
+    payload: TaskBlockDirectRequest | None = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("admin")),
+):
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
+    reason = payload.reason.strip() if payload and payload.reason else None
+    _apply_task_block(db, task, admin, reason)
+    db.commit()
+    db.refresh(task)
+    return _serialize_task(task)
+
+
+@router.post("/tasks/{task_id}/unblock", response_model=TaskResponse)
+def unblock_task_admin(
+    task_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("admin")),
+):
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
+    _apply_task_unblock(db, task, admin)
+    db.commit()
+    db.refresh(task)
+    return _serialize_task(task)
 
 
 @router.get("/tasks/{task_id}", response_model=TaskWithSubTasksResponse)
@@ -1781,6 +2098,7 @@ def get_task_progress(
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
 
     ensure_user_can_manage_task(task, current_user)
+    ensure_task_not_blocked(task)
 
     excluded_sub_task_ids = (
         db.query(SubTaskUpdateRequest.sub_task_id)
@@ -1846,6 +2164,7 @@ def get_task_timeline(
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
 
     ensure_user_can_manage_task(task, current_user)
+    ensure_task_not_blocked(task)
 
     excluded_sub_task_ids = (
         db.query(SubTaskUpdateRequest.sub_task_id)
@@ -1969,6 +2288,7 @@ def update_task_sub_task_priorities(
         raise api_error(status_code=404, code="TASK_NOT_FOUND", message="Task not found")
 
     ensure_user_can_manage_task(task, current_user)
+    ensure_task_not_blocked(task)
 
     if not task.sub_tasks:
         raise api_error(

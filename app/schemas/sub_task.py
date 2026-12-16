@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -59,6 +59,7 @@ class SubTaskResponse(BaseModel):
     description: str
     status: str
     tag: str | None = None
+    is_overdue: bool = False
     raw_weightage_priority: Annotated[int | None, Field(ge=0, le=10)]
     weightage_priority: Annotated[int, Field(ge=0, le=100)]
     subtask_priority: str

@@ -92,6 +92,25 @@ def _ensure_sqlite_tasks_columns():
                 connection.execute(
                     text("ALTER TABLE tasks ADD COLUMN non_priority_flag BOOLEAN NOT NULL DEFAULT 0")
                 )
+            if "blocked_at" not in existing_columns:
+                connection.execute(text("ALTER TABLE tasks ADD COLUMN blocked_at DATETIME"))
+            if "blocked_reason" not in existing_columns:
+                connection.execute(text("ALTER TABLE tasks ADD COLUMN blocked_reason VARCHAR"))
+            if "blocked_by" not in existing_columns:
+                connection.execute(text("ALTER TABLE tasks ADD COLUMN blocked_by INTEGER"))
+            if "previous_status" not in existing_columns:
+                connection.execute(text("ALTER TABLE tasks ADD COLUMN previous_status VARCHAR"))
+            if "total_blocked_seconds" not in existing_columns:
+                connection.execute(
+                    text("ALTER TABLE tasks ADD COLUMN total_blocked_seconds INTEGER NOT NULL DEFAULT 0")
+                )
+            existing_block_req_cols = {
+                row[1] for row in connection.execute(text("PRAGMA table_info(task_block_requests)"))
+            }
+            if existing_block_req_cols and "request_type" not in existing_block_req_cols:
+                connection.execute(
+                    text("ALTER TABLE task_block_requests ADD COLUMN request_type VARCHAR NOT NULL DEFAULT 'block'")
+                )
             return
 
         # PostgreSQL and other backends that support IF NOT EXISTS.
@@ -130,6 +149,24 @@ def _ensure_sqlite_tasks_columns():
         )
         connection.execute(
             text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS non_priority_flag BOOLEAN NOT NULL DEFAULT FALSE")
+        )
+        connection.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP")
+        )
+        connection.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS blocked_reason VARCHAR")
+        )
+        connection.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS blocked_by INTEGER")
+        )
+        connection.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS previous_status VARCHAR")
+        )
+        connection.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS total_blocked_seconds INTEGER NOT NULL DEFAULT 0")
+        )
+        connection.execute(
+            text("ALTER TABLE task_block_requests ADD COLUMN IF NOT EXISTS request_type VARCHAR NOT NULL DEFAULT 'block'")
         )
 
 
